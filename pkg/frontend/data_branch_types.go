@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -255,6 +256,18 @@ func (m *branchMetaInfo) hasLCA() bool {
 	return m.lcaTableId != 0
 }
 
+// The commit image is usable for a window entirely after a direct physical
+// fork. Rebuilds and reclaimed aliases have separate history rules.
+func (m *branchMetaInfo) directPickAfterForkCommit(src, dst uint64, lower, commit types.TS) bool {
+	if m.lcaTableId != src || len(m.pathFromLCAToTar) != 1 ||
+		len(m.pathFromLCAToBase) != 2 || m.pathFromLCAToBase[1] != dst ||
+		slices.Contains(m.pathFromLCAToBaseLineageOnly, true) || slices.Contains(m.pathFromLCAToBaseClearsRows, true) {
+		return false
+	}
+	fork := m.pathFromLCAToBaseTS[1]
+	return !fork.IsEmpty() && fork.LT(&commit) && commit.LE(&lower)
+}
+
 func firstDataBranchForkIndex(lineageOnly []bool, pathLen int) (int, bool) {
 	for i := 1; i < pathLen; i++ {
 		if i < len(lineageOnly) && lineageOnly[i] {
@@ -384,6 +397,7 @@ type tableStuff struct {
 	boundedPick                       bool
 	tarClearBaseline                  *dataBranchSnapshotRelation
 	tarPathDefs, basePathDefs         []*plan.TableDef
+	pickForkCommit, pickLower         types.TS
 	// Bounded PICK copies source values without firing destination ON UPDATE
 	// expressions for columns its generated UPDATE leaves unchanged.
 	pickOnUpdateNames []string

@@ -22,6 +22,7 @@ import (
 	"math"
 	"math/big"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -391,6 +393,228 @@ func appendPickedBatchRows(
 	}
 
 	return nil
+}
+
+// reconcileDirectBoundedPick separates the source window from the fork check.
+// Its source changes use the lower snapshot, while conflicts include both
+// divergence at the fork's commit and the child's subsequent change stream.
+func reconcileDirectBoundedPick(
+	ctx context.Context, ses *Session, bh BackgroundExec, tables tableStuff, emit emitFunc,
+	sourceRows, sourceDeletes, childRows, childDeletes databranchutils.BranchHashmap,
+) error {
+	if sourceRows.ItemCount() == 0 && sourceDeletes.ItemCount() == 0 {
+		return nil
+	}
+	parent := dataBranchHistoricalProbeStuff(ctx, tables, tables.tarRel)
+	child := dataBranchHistoricalProbeStuff(ctx, tables, tables.baseRel)
+	parentIdent, childIdent := tables.endpointIdentities(ctx, ses)
+	parent.lcaIdent, child.lcaIdent = &parentIdent, &childIdent
+	parentCols, err := directPickForkColumns(ctx, ses, parent, tables.pickForkCommit)
+	if err != nil {
+		return err
+	}
+	childCols, err := directPickForkColumns(ctx, ses, child, tables.pickForkCommit)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(parentCols, childCols) {
+		parentCols = nil
+	}
+	apply := func(wrapped batchWithKind) (bool, error) {
+		if wrapped.kind != diffDelete || !wrapped.fromUpdate {
+			if stop, err := reconcileDirectPickBatch(ctx, ses, bh, tables, parent, child,
+				parentCols, dataBranchKeySet{childRows, childDeletes}, wrapped, emit); stop || err != nil {
+				return stop, err
+			}
+		}
+		tables.retPool.releaseRetBatch(wrapped.batch, false)
+		return false, nil
+	}
+	const side = diffSideTarget
+	name := tables.tarRel.GetTableName()
+	if err := findDeleteAndUpdateBat(ctx, ses, bh, parent, name, side, func(wrapped batchWithKind) error {
+		_, err := emitBatch(apply, wrapped, false, tables.retPool)
+		return err
+	}, tables.pickLower, true, sourceRows, sourceDeletes, 1, nil); err != nil {
+		return err
+	}
+	_, err = emitDataBranchClearChanges(ctx, ses, tables, sourceRows,
+		batchWithKind{name: name, side: side, kind: diffInsert}, apply)
+	return err
+}
+
+// A probe projects rows into the current source layout. Compare only actual
+// commit columns and require every visible commit column to be represented.
+// NULL padding for an unavailable column cannot prove that two rows agree.
+func directPickForkColumns(ctx context.Context, ses *Session, probe tableStuff, at types.TS) ([]int, error) {
+	_, def, _, err := lcaProbeTableDefAtSnapshot(ctx, ses, probe, at)
+	if err != nil {
+		return nil, err
+	}
+	layout, err := buildLCAProbeColumnLayout(def, probe.tarRel.GetTableDef(ctx),
+		probe.def.colNames, probe.def.colTypes, probe.def.tarOnlyIdxes, probe.def.lcaColNames, true)
+	if err != nil {
+		return nil, err
+	}
+	var visible []int
+	for i, name := range layout.attrs {
+		if col := dataBranchColumnDefByName(def, name); col != nil && isDataBranchUserVisibleColumn(col) {
+			visible = append(visible, layout.targetIdxes[i])
+		}
+	}
+	count := 0
+	for _, col := range def.Cols {
+		if isDataBranchUserVisibleColumn(col) {
+			count++
+		}
+	}
+	if len(visible) != count {
+		return nil, nil
+	}
+	return visible, nil
+}
+
+func reconcileDirectPickBatch(
+	ctx context.Context, ses *Session, bh BackgroundExec, tables, parent, child tableStuff,
+	forkCols []int, childChanges dataBranchKeySet, wrapped batchWithKind, emit emitFunc,
+) (bool, error) {
+	keys := batch.NewWithSize(1)
+	keys.Vecs[0] = wrapped.batch.Vecs[tables.def.pkColIdx]
+	keys.SetRowCount(wrapped.batch.RowCount())
+	at := tables.pickForkCommit.ToTimestamp()
+	parentRows, absentParent, err := probeDataBranchRows(ctx, ses, bh, keys, parent, at)
+	if err != nil {
+		return false, err
+	}
+	defer tables.retPool.releaseRetBatch(parentRows, false)
+	childRows, absentChild, err := probeDataBranchRows(ctx, ses, bh, keys, child, at)
+	if err != nil {
+		return false, err
+	}
+	defer tables.retPool.releaseRetBatch(childRows, false)
+	changed, err := childChanges.selectRows(keys.Vecs[0])
+	if err != nil {
+		return false, err
+	}
+	liveRows, absentLive := childRows, absentChild
+	if len(changed) != 0 {
+		liveRows, absentLive, err = probeDataBranchRows(ctx, ses, bh, keys, child, timestamp.Timestamp{})
+		if err != nil {
+			return false, err
+		}
+		defer tables.retPool.releaseRetBatch(liveRows, false)
+	}
+
+	var conflicts, inserts, updates, nativeUpdates, deletes []int64
+	commitLayout := tables
+	commitLayout.def.commonIdxes = forkCols
+	parentRow, childRow, liveRow := 0, 0, 0
+	for i := range keys.RowCount() {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		row := int64(i)
+		parentMissing := consumeDirectPickIndex(&absentParent, row)
+		childMissing := consumeDirectPickIndex(&absentChild, row)
+		liveMissing := consumeDirectPickIndex(&absentLive, row)
+		postCommitChange := consumeDirectPickIndex(&changed, row)
+		forkConflict := parentMissing != childMissing
+		if !parentMissing && !childMissing {
+			forkConflict = len(forkCols) == 0
+			if !forkConflict {
+				cmp, err := compareRowInWrappedBatches(ctx, ses, commitLayout, parentRow, childRow, false,
+					batchWithKind{batch: parentRows}, batchWithKind{batch: childRows})
+				if err != nil {
+					return false, err
+				}
+				forkConflict = cmp != 0
+			}
+		}
+		if !parentMissing {
+			parentRow++
+		}
+		if !childMissing {
+			childRow++
+		}
+		if !forkConflict && wrapped.kind == diffDelete && liveMissing {
+			continue // Both sides deleted the row, or it never reached the child.
+		}
+		if !forkConflict && !wrapped.fromUpdate && wrapped.kind == diffInsert && !liveMissing {
+			cmp, err := compareRowInWrappedBatches(ctx, ses, tables, i, liveRow, false,
+				wrapped, batchWithKind{batch: liveRows})
+			if err != nil {
+				return false, err
+			}
+			if cmp == 0 {
+				liveRow++
+				continue // Identical inserts have already converged.
+			}
+			postCommitChange = true
+		}
+		if forkConflict || postCommitChange {
+			conflicts = append(conflicts, row)
+		}
+		switch {
+		case wrapped.kind == diffDelete:
+			if !liveMissing {
+				deletes = append(deletes, row)
+			}
+		case liveMissing:
+			inserts = append(inserts, row)
+		default:
+			native := false
+			for _, idx := range tables.def.indexedSpecialUpdateIdxes {
+				cmp, err := compareSingleValInVector(ctx, ses, i, liveRow, wrapped.batch.Vecs[idx], liveRows.Vecs[idx])
+				if err != nil {
+					return false, err
+				}
+				native = native || cmp != 0
+			}
+			if native {
+				nativeUpdates = append(nativeUpdates, row)
+			} else {
+				updates = append(updates, row)
+			}
+		}
+		if !liveMissing {
+			liveRow++
+		}
+	}
+	emitRows := func(rows []int64, kind string, side int, fromUpdate, native bool) (bool, error) {
+		if len(rows) == 0 {
+			return false, nil
+		}
+		out := tables.retPool.acquireRetBatch(tables, false, ses.proc.Mp())
+		if err := out.Union(wrapped.batch, rows, ses.proc.Mp()); err != nil {
+			tables.retPool.releaseRetBatch(out, false)
+			return false, err
+		}
+		return emitBatch(emit, batchWithKind{batch: out, kind: kind, side: side,
+			name: wrapped.name, fromUpdate: fromUpdate, requiresNativeUpdate: native}, false, tables.retPool)
+	}
+	// A marker only records the conflict. ACCEPT applies the separate source
+	// operation using the child's actual row presence.
+	if stop, err := emitRows(conflicts, diffDelete, diffSideBase, true, false); stop || err != nil {
+		return stop, err
+	}
+	if stop, err := emitRows(inserts, diffInsert, diffSideTarget, false, false); stop || err != nil {
+		return stop, err
+	}
+	if stop, err := emitRows(updates, diffInsert, diffSideTarget, true, false); stop || err != nil {
+		return stop, err
+	}
+	if stop, err := emitRows(nativeUpdates, diffInsert, diffSideTarget, true, true); stop || err != nil {
+		return stop, err
+	}
+	return emitRows(deletes, diffDelete, diffSideTarget, false, false)
+}
+
+func consumeDirectPickIndex(indexes *[]int64, row int64) bool {
+	if len(*indexes) == 0 || (*indexes)[0] != row {
+		return false
+	}
+	*indexes = (*indexes)[1:]
+	return true
 }
 
 // extractPKAsString serializes the PK column(s) of a batch row into a

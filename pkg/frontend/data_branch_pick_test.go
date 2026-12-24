@@ -43,6 +43,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDirectPickAfterForkCommit(t *testing.T) {
+	fork := *types.BuildTSForTest(10, 0)
+	commit := *types.BuildTSForTest(20, 1)
+	for _, tc := range []struct {
+		name             string
+		src, dst         uint64
+		tarPath, dstPath []uint64
+		lower, fork      types.TS
+		rebuild, clear   bool
+		want             bool
+	}{
+		{"direct", 1, 2, []uint64{1}, []uint64{1, 2}, commit, fork, false, false, true},
+		{"window crosses commit", 1, 2, []uint64{1}, []uint64{1, 2}, commit.Prev(), fork, false, false, false},
+		{"no commit gap", 1, 2, []uint64{1}, []uint64{1, 2}, commit, commit, false, false, false},
+		{"reverse", 2, 1, []uint64{1, 2}, []uint64{1}, commit, fork, false, false, false},
+		{"siblings", 2, 3, []uint64{1, 2}, []uint64{1, 3}, commit, fork, false, false, false},
+		{"grandchild", 1, 3, []uint64{1}, []uint64{1, 2, 3}, commit, fork, false, false, false},
+		{"reclaimed alias", 1, 3, []uint64{1}, []uint64{1, 2}, commit, fork, false, false, false},
+		{"rebuild", 1, 2, []uint64{1}, []uint64{1, 2}, commit, fork, true, false, false},
+		{"clear", 1, 2, []uint64{1}, []uint64{1, 2}, commit, fork, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lineage := branchMetaInfo{lcaTableId: 1, pathFromLCAToTar: tc.tarPath, pathFromLCAToBase: tc.dstPath,
+				pathFromLCAToBaseTS:          []types.TS{{}, tc.fork},
+				pathFromLCAToBaseLineageOnly: []bool{false, tc.rebuild}, pathFromLCAToBaseClearsRows: []bool{false, tc.clear}}
+			require.Equal(t, tc.want, lineage.directPickAfterForkCommit(tc.src, tc.dst, tc.lower, commit))
+		})
+	}
+}
+
 func TestValidateBetweenSnapshotRange(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -2287,7 +2287,7 @@ func constructChangeHandle(
 	}()
 
 	if tarRange, baseRange, err = decideCollectRange(
-		ctx, ses, bh, *tables, branchInfo,
+		ctx, ses, bh, tables, branchInfo, betweenFrom,
 	); err != nil {
 		return
 	}
@@ -3063,8 +3063,9 @@ func decideCollectRange(
 	ctx context.Context,
 	ses *Session,
 	bh BackgroundExec,
-	tables tableStuff,
+	tables *tableStuff,
 	dagInfo *branchMetaInfo,
+	betweenFrom *types.TS,
 ) (
 	tarCollectRange collectRange,
 	baseCollectRange collectRange,
@@ -3185,14 +3186,14 @@ func decideCollectRange(
 	// not apply either.
 	if dagInfo.lcaTableId == 0 {
 		if tarCollectRange, _, err = buildSideCollectRange(
-			ctx, ses, bh, tables, dedupeBranchIdentities(tarIdent, baseIdent), tarSp, tarCTS,
+			ctx, ses, bh, *tables, dedupeBranchIdentities(tarIdent, baseIdent), tarSp, tarCTS,
 			dagInfo.pathFromLCAToTar, dagInfo.pathFromLCAToTarTS, dagInfo.pathFromLCAToTarClearsRows,
 			nil, nil, types.TS{}, true,
 		); err != nil {
 			return
 		}
 		if baseCollectRange, _, err = buildSideCollectRange(
-			ctx, ses, bh, tables, dedupeBranchIdentities(baseIdent, tarIdent), baseSp, baseCTS,
+			ctx, ses, bh, *tables, dedupeBranchIdentities(baseIdent, tarIdent), baseSp, baseCTS,
 			dagInfo.pathFromLCAToBase, dagInfo.pathFromLCAToBaseTS, dagInfo.pathFromLCAToBaseClearsRows,
 			nil, nil, types.TS{}, true,
 		); err != nil {
@@ -3310,13 +3311,13 @@ func decideCollectRange(
 
 	var tarHasZeroHistory, baseHasZeroHistory bool
 	if tarCollectRange, tarHasZeroHistory, err = buildSideCollectRange(
-		ctx, ses, bh, tables, dedupeBranchIdentities(tarIdent, baseIdent), tarSp, tarCTS,
+		ctx, ses, bh, *tables, dedupeBranchIdentities(tarIdent, baseIdent), tarSp, tarCTS,
 		tarPath, tarPathTS, dagInfo.pathFromLCAToTarClearsRows, basePathTS, dagInfo.pathFromLCAToBaseLineageOnly, baseSp, false,
 	); err != nil {
 		return
 	}
 	if baseCollectRange, baseHasZeroHistory, err = buildSideCollectRange(
-		ctx, ses, bh, tables, dedupeBranchIdentities(baseIdent, tarIdent), baseSp, baseCTS,
+		ctx, ses, bh, *tables, dedupeBranchIdentities(baseIdent, tarIdent), baseSp, baseCTS,
 		basePath, basePathTS, dagInfo.pathFromLCAToBaseClearsRows, tarPathTS, dagInfo.pathFromLCAToTarLineageOnly, tarSp, false,
 	); err != nil {
 		return
@@ -3341,6 +3342,9 @@ func decideCollectRange(
 			zap.Bool("target-zero-history", tarHasZeroHistory),
 			zap.Bool("base-zero-history", baseHasZeroHistory),
 		)
+	} else if betweenFrom != nil && !tables.lcaHasZeroHistory &&
+		dagInfo.directPickAfterForkCommit(tarTableID, baseTableID, *betweenFrom, baseCTS) {
+		tables.pickForkCommit, tables.pickLower = baseCTS, *betweenFrom
 	}
 	return
 }

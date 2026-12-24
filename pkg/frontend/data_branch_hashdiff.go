@@ -1105,9 +1105,10 @@ func hashDiff(
 		sourceKeys = dataBranchKeySet{pickKeyHashmap}
 		destinationKeys = sourceKeys
 	}
-	// MERGE writes only keys affected on the source. Fake primary keys
-	// represent row versions and still require full destination comparison.
-	buildSourceFirst := copt.merge && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory &&
+	directPick := !tblStuff.pickForkCommit.IsEmpty() && !tblStuff.tarVisibleState && !tblStuff.baseVisibleState
+	// MERGE and a direct bounded PICK only need destination evidence for
+	// keys changed on the source. Fake keys represent physical row versions.
+	buildSourceFirst := (copt.merge || directPick) && dagInfo.hasLCA() && !tblStuff.lcaHasZeroHistory &&
 		tblStuff.def.pkKind != fakeKind && !tblStuff.tarVisibleState && !tblStuff.baseVisibleState
 	var mergeHashmapOptions []databranchutils.BranchHashmapOption
 	if copt.merge && dagInfo.hasLCA() {
@@ -1203,7 +1204,12 @@ func hashDiff(
 	}
 
 	diffStart := time.Now()
-	if (!dagInfo.hasLCA() || tblStuff.lcaHasZeroHistory) && tblStuff.tarClearBaseline == nil {
+	if directPick {
+		if err = reconcileDirectBoundedPick(ctx, ses, bh, tblStuff, emit,
+			tarDataHashmap, tarTombstoneHashmap, baseDataHashmap, baseTombstoneHashmap); err != nil {
+			return
+		}
+	} else if (!dagInfo.hasLCA() || tblStuff.lcaHasZeroHistory) && tblStuff.tarClearBaseline == nil {
 		if err = hashDiffIfNoLCA(
 			ctx, ses, tblStuff, copt, emit,
 			tarDataHashmap, tarTombstoneHashmap,
